@@ -1,0 +1,32 @@
+# maccmap: sign-extension elimination. Each signed operand narrower than
+# the sum adds its inverted sign bit once and a constant, instead of
+# copies of its sign bit in every column above it. Covers signed ports,
+# sign extensions written out on unsigned ports, and subtraction.
+read_verilog <<EOT
+module top(input signed [7:0] a, b, input [5:0] c, input [3:0] d, output [17:0] y, output [17:0] z);
+	assign y = a - (b <<< 3) + (a <<< 5) - $signed(c);
+	assign z = {{10{a[7]}}, a} - {{9{b[7]}}, b, 1'b0} + {{14{d[3]}}, d} + {12'h0, c} - {{12{c[5]}}, c};
+endmodule
+EOT
+prep -top top
+design -save gold
+alumacc
+maccmap
+opt_clean
+design -stash gate
+design -load gold
+design -copy-from gate -as gate top
+rename top gold
+miter -equiv -flatten -make_assert gold gate miter
+sat -verify -prove-asserts -show-ports miter
+design -reset
+
+# Fewer full-adder bits than with the sign bits copied (192 XOR gates).
+read_verilog <<EOT
+module top(input [15:0] d0, d1, d2, output [24:0] y);
+	assign y = {{9{d0[15]}}, d0} - {{7{d0[15]}}, d0, 2'h0} + {{5{d1[15]}}, d1, 4'h0}
+	         - {{7{d1[15]}}, d1, 2'h0} + {{3{d2[15]}}, d2, 6'h0} + {{8{d2[15]}}, d2, 1'h0};
+endmodule
+EOT
+synth -top top -flatten -noabc
+select -assert-max 184 t:$_XOR_

@@ -47,8 +47,58 @@ struct MaccmapWorker
 		}
 	}
 
+	dict<RTLIL::SigBit, RTLIL::SigBit> inverted;
+
+	// One inverter per bit, shared by every term that inverts it, so that
+	// copies of an inverted bit in one column still pair up in add().
+	RTLIL::SigBit invert(RTLIL::SigBit bit)
+	{
+		if (!bit.wire)
+			return bit == State::S0 ? State::S1 : bit == State::S1 ? State::S0 : bit;
+		auto it = inverted.find(bit);
+		if (it != inverted.end())
+			return it->second;
+		return inverted[bit] = module->Not(NEW_ID, RTLIL::SigSpec(bit))[0];
+	}
+
 	void add(RTLIL::SigSpec a, bool is_signed, bool do_subtract)
 	{
+		// An operand whose top bits are copies of one bit (a sign extension
+		// written out, e.g. {{9{x[15]}}, x}) is that bit's signed value.
+		if (!is_signed) {
+			int n = GetSize(a);
+			while (n > 1 && a[n-1].wire && a[n-1] == a[n-2])
+				n--;
+			if (n < GetSize(a) && n < width) {
+				a = a.extract(0, n);
+				is_signed = true;
+			}
+		}
+
+		// Sign-extension elimination: a signed n-bit v narrower than the sum
+		// is (v with its sign bit inverted, unsigned) - 2^(n-1). The term
+		// then adds one bit per column up to n-1 instead of copies of its
+		// sign bit in every column above, and the constants of all terms
+		// fold into one through add(). Subtracted: -v = ~v + 1, where ~v is
+		// the sign extension of the n-bit ~v.
+		int n = GetSize(a);
+		if (is_signed && n > 1 && n < width && a[n-1].wire)
+		{
+			if (do_subtract) {
+				RTLIL::SigSpec inv;
+				for (auto bit : a)
+					inv.append(invert(bit));
+				a = inv;
+				add(State::S1, 0);
+			}
+			for (int i = 0; i < n-1; i++)
+				add(a[i], i);
+			add(invert(a[n-1]), n-1);
+			for (int i = n-1; i < width; i++)
+				add(State::S1, i);
+			return;
+		}
+
 		a.extend_u0(width, is_signed);
 
 		if (do_subtract) {
