@@ -1,0 +1,39 @@
+# maccmap -tree: sums as balanced trees of $add and $sub. Signed and unsigned
+# terms, shifts, subtraction, a constant, products with constants and not, a
+# sum that wraps, one that is negative as a whole.
+read_verilog <<EOT
+module top(input signed [5:0] a, b, input [4:0] c, input [2:0] d,
+           output [13:0] y, z, output [5:0] w, output signed [11:0] n, output [9:0] p);
+	assign y = a - (b <<< 3) + (a <<< 5) - $signed({1'b0, c}) + 100;
+	assign z = {{8{a[5]}}, a} - {{7{b[5]}}, b, 1'b0} + {{11{d[2]}}, d} + {9'h0, c} - 3;
+	assign w = a + c + d + (c << 2) + (d << 4);
+	assign n = -a - b * 23 - $signed({1'b0, d}) * 11;
+	assign p = c * d + c * 7 + (d << 6) - 9;
+endmodule
+EOT
+prep -top top
+design -save gold
+alumacc
+select -assert-min 5 t:$macc_v2 t:$macc %u
+maccmap -tree
+select -assert-none t:$macc_v2 t:$macc %u t:$fa %u
+opt_clean
+techmap
+design -stash gate
+design -load gold
+design -copy-from gate -as gate top
+rename top gold
+miter -equiv -flatten -make_assert gold gate miter
+sat -verify -prove-asserts -show-ports miter
+design -reset
+
+# On the ECP5: no more than a lookup table and a half a bit of each addition,
+# where full adders take two (24 bits, 7 additions).
+read_verilog <<EOT
+module top(input [15:0] d0, d1, d2, d3, d4, d5, d6, d7, output [18:0] y);
+	assign y = d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7;
+endmodule
+EOT
+synth_ecp5 -abc9 -top top
+select -assert-max 64 t:CCU2C
+select -assert-max 4 t:LUT4

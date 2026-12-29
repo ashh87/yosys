@@ -32,7 +32,7 @@
 YOSYS_NAMESPACE_BEGIN
 
 // see maccmap.cc
-extern void maccmap(RTLIL::Module *module, RTLIL::Cell *cell, bool unmap = false);
+extern void maccmap(RTLIL::Module *module, RTLIL::Cell *cell, bool unmap = false, bool tree = false);
 
 YOSYS_NAMESPACE_END
 

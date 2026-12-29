@@ -513,6 +513,7 @@ struct SynthLatticePass : public ScriptPass
 			if (family == "xo3" || help_mode)
 				run("booth", "(only if '-family xo3')");
 			run("alumacc");
+			run("maccmap -tree"); // a carry chain adds a bit per LUT, $fa takes two
 			run("opt");
 			run("memory -nomap" + no_rw_check_opt);
 			run("opt_clean");

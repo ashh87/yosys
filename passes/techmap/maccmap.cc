@@ -307,12 +307,174 @@ struct MaccmapWorker
 	}
 };
 
+// A sum as a balanced tree of $add and $sub cells, each as wide as its value
+// needs, for chips whose carry chains add at the cost of one lookup table a
+// bit: a full adder of the default mapping takes two.
+struct MaccTree
+{
+	struct Term {
+		RTLIL::SigSpec sig; // times 2**low
+		int low;
+		bool do_subtract, is_signed;
+		int level, order;
+	};
+
+	RTLIL::Module *module;
+	int width;
+	std::string src;
+	std::vector<Term> terms;
+	RTLIL::Const constant;
+	int count = 0;
+
+	MaccTree(RTLIL::Module *module, int width, std::string src) :
+			module(module), width(width), src(src), constant(0, width) { }
+
+	void add(RTLIL::SigSpec sig, int low, bool do_subtract, bool is_signed, int level)
+	{
+		// the bits of the sum only
+		if (low >= width || GetSize(sig) == 0)
+			return;
+		if (GetSize(sig) > width - low) {
+			sig = sig.extract(0, width - low);
+			is_signed = false;
+		}
+
+		// a sign repeated at the top is a narrower signed number; so is one
+		// that reaches the top of the sum
+		int size = GetSize(sig);
+		if (is_signed || low + size == width) {
+			while (size > 1 && sig[size-2] == sig[size-1])
+				size--;
+			if (size < GetSize(sig))
+				is_signed = true;
+		}
+		if (!is_signed || sig[size-1] == State::S0) {
+			is_signed = false;
+			while (size > 0 && sig[size-1] == State::S0)
+				size--;
+		}
+
+		int zeros = 0;
+		while (zeros < size && sig[zeros] == State::S0)
+			zeros++;
+		if (zeros == size)
+			return;
+		sig = sig.extract(zeros, size - zeros);
+		low += zeros;
+
+		if (sig.is_fully_const()) {
+			RTLIL::SigSpec whole(State::S0, low);
+			whole.append(sig);
+			constant = do_subtract ?
+					RTLIL::const_sub(constant, whole.as_const(), is_signed, is_signed, width) :
+					RTLIL::const_add(constant, whole.as_const(), is_signed, is_signed, width);
+			return;
+		}
+		terms.push_back({sig, low, do_subtract, is_signed, level, count++});
+	}
+
+	// A product with a constant: its signed digits, no two of them neighbours.
+	void add_scaled(RTLIL::SigSpec sig, RTLIL::Const by, bool do_subtract, bool is_signed)
+	{
+		std::vector<bool> bits;
+		for (int i = 0; i < width + 1; i++)
+			bits.push_back(i < GetSize(by) ? by[i] == State::S1 :
+					is_signed && GetSize(by) && by[GetSize(by)-1] == State::S1);
+		bool carry = false;
+		for (int i = 0; i < width; i++) {
+			int digit = bits[i] + carry;
+			carry = digit == 2 || (digit == 1 && bits[i+1]);
+			if (digit == 1)
+				add(sig, i, do_subtract != carry, is_signed, 0);
+		}
+	}
+
+	void merge(Term a, Term b)
+	{
+		bool subtract = a.do_subtract != b.do_subtract;
+		bool negate = !subtract && a.do_subtract;
+		if (subtract ? a.do_subtract : a.low > b.low)
+			std::swap(a, b);
+		int low = std::min(a.low, b.low);
+		int level = std::max(a.level, b.level) + 1;
+
+		// the bits of a below b's are the sum's own
+		RTLIL::SigSpec below;
+		if (a.low < b.low) {
+			int n = b.low - a.low;
+			if (GetSize(a.sig) <= n)
+				a.sig.extend_u0(a.is_signed ? n + 1 : n, a.is_signed);
+			below = a.sig.extract(0, n);
+			a.sig = a.sig.extract(n, GetSize(a.sig) - n);
+			if (GetSize(a.sig) == 0 && !subtract) {
+				below.append(b.sig);
+				add(below, low, negate, b.is_signed, level - 1);
+				return;
+			}
+			if (GetSize(a.sig) == 0)
+				a.sig = State::S0;
+		} else if (a.low > b.low) {
+			RTLIL::SigSpec zeros(State::S0, a.low - b.low);
+			zeros.append(a.sig);
+			a.sig = zeros;
+		}
+
+		bool is_signed = a.is_signed || b.is_signed || subtract;
+		if (is_signed && !a.is_signed)
+			a.sig.append(State::S0);
+		if (is_signed && !b.is_signed)
+			b.sig.append(State::S0);
+		int size = std::min(width - b.low, std::max(GetSize(a.sig), GetSize(b.sig)) + 1);
+		RTLIL::Wire *y = module->addWire(NEW_ID, size);
+		RTLIL::Cell *cell = subtract ?
+				module->addSub(NEW_ID, a.sig, b.sig, y, is_signed) :
+				module->addAdd(NEW_ID, a.sig, b.sig, y, is_signed);
+		cell->set_src_attribute(src);
+		below.append(y);
+		add(below, low, negate, is_signed, level);
+	}
+
+	RTLIL::SigSpec synth()
+	{
+		RTLIL::Const rest = constant;
+		constant = RTLIL::Const(0, width);
+		if (rest.as_bool()) {
+			// (as a term: add() would only set it aside again)
+			int low = 0;
+			while (rest[low] != State::S1)
+				low++;
+			int size = width - low;
+			while (size > 1 && rest[low+size-2] == rest[low+size-1])
+				size--;
+			bool is_signed = rest[low+size-1] == State::S1 && low + size < width;
+			terms.push_back({RTLIL::SigSpec(rest).extract(low, size), low, false, is_signed, 0, count++});
+		}
+		// the two that are known first, of those the two that start lowest
+		while (GetSize(terms) > 1) {
+			std::sort(terms.begin(), terms.end(), [](const Term &a, const Term &b) {
+				return std::tie(a.level, a.low, a.order) < std::tie(b.level, b.low, b.order);
+			});
+			Term a = terms[0], b = terms[1];
+			terms.erase(terms.begin(), terms.begin() + 2);
+			merge(a, b);
+		}
+		if (terms.empty())
+			return RTLIL::SigSpec(State::S0, width);
+		RTLIL::SigSpec y(State::S0, terms[0].low);
+		y.append(terms[0].sig);
+		y.extend_u0(width, terms[0].is_signed);
+		if (terms[0].do_subtract)
+			y = module->Neg(NEW_ID, y, true, src);
+		return y;
+	}
+};
+
 PRIVATE_NAMESPACE_END
 YOSYS_NAMESPACE_BEGIN
 
-extern void maccmap(RTLIL::Module *module, RTLIL::Cell *cell, bool unmap = false);
+extern void maccmap(RTLIL::Module *module, RTLIL::Cell *cell, bool unmap = false, bool tree = false);
 
-void maccmap(RTLIL::Module *module, RTLIL::Cell *cell, bool unmap)
+void maccmap(RTLIL::Module *module, RTLIL::Cell *cell, bool unmap, bool tree)
 {
 	int width = GetSize(cell->getPort(ID::Y));
 
@@ -336,7 +498,26 @@ void maccmap(RTLIL::Module *module, RTLIL::Cell *cell, bool unmap)
 			log("  %s %s * %s (%dx%d bits, %s)\n", term.do_subtract ? "sub" : "add", log_signal(term.in_a), log_signal(term.in_b),
 					GetSize(term.in_a), GetSize(term.in_b), term.is_signed ? "signed" : "unsigned");
 
-	if (unmap)
+	if (tree)
+	{
+		MaccTree worker(module, width, cell->get_src_attribute());
+		for (auto &term : macc.terms) {
+			RTLIL::SigSpec a = term.in_a, b = term.in_b;
+			if (a.is_fully_const())
+				std::swap(a, b);
+			if (GetSize(term.in_b) == 0) {
+				worker.add(term.in_a, 0, term.do_subtract, term.is_signed, 0);
+			} else if (b.is_fully_def()) {
+				worker.add_scaled(a, b.as_const(), term.do_subtract, term.is_signed);
+			} else {
+				RTLIL::Wire *y = module->addWire(NEW_ID, std::min(width, GetSize(a) + GetSize(b)));
+				module->addMul(NEW_ID, a, b, y, term.is_signed)->set_src_attribute(cell->get_src_attribute());
+				worker.add(y, 0, term.do_subtract, term.is_signed, 1);
+			}
+		}
+		module->connect(cell->getPort(ID::Y), worker.synth());
+	}
+	else if (unmap)
 	{
 		struct summand_t {
 			RTLIL::SigSpec sig;
@@ -441,17 +622,22 @@ struct MaccmapPass : public Pass {
 	{
 		//   |---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|---v---|
 		log("\n");
-		log("    maccmap [-unmap] [selection]\n");
+		log("    maccmap [-unmap|-tree] [selection]\n");
 		log("\n");
 		log("This pass maps $macc cells to yosys $fa and $alu cells. When the -unmap option\n");
 		log("is used then the $macc cell is mapped to $add, $sub, etc. cells instead: a\n");
 		log("left-deep chain with the addends first, so that every product has its own\n");
 		log("adder.\n");
 		log("\n");
+		log("With -tree it is mapped to $add and $sub cells too, as a balanced tree, each\n");
+		log("cell as wide as its value needs, a product with a constant as the sum of its\n");
+		log("signed digits. Where a carry chain adds at one lookup table a bit this takes\n");
+		log("about half of what the full adders do.\n");
+		log("\n");
 	}
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override
 	{
-		bool unmap_mode = false;
+		bool unmap_mode = false, tree_mode = false;
 
 		log_header(design, "Executing MACCMAP pass (map $macc cells).\n");
 
@@ -459,6 +645,10 @@ struct MaccmapPass : public Pass {
 		for (argidx = 1; argidx < args.size(); argidx++) {
 			if (args[argidx] == "-unmap") {
 				unmap_mode = true;
+				continue;
+			}
+			if (args[argidx] == "-tree") {
+				tree_mode = true;
 				continue;
 			}
 			break;
@@ -469,7 +659,7 @@ struct MaccmapPass : public Pass {
 		for (auto cell : mod->selected_cells())
 			if (cell->type.in(ID($macc), ID($macc_v2))) {
 				log("Mapping %s.%s (%s).\n", mod, cell, cell->type.unescape());
-				maccmap(mod, cell, unmap_mode);
+				maccmap(mod, cell, unmap_mode, tree_mode);
 				mod->remove(cell);
 			}
 	}
