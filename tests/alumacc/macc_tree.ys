@@ -37,3 +37,24 @@ EOT
 synth_ecp5 -abc9 -top top
 select -assert-max 64 t:CCU2C
 select -assert-max 4 t:LUT4
+design -reset
+
+# Terms without a bit in common are one: one addition for four of them.
+read_verilog <<EOT
+module top(input [7:0] a, b, c, d, output [24:0] y);
+	assign y = a + (b << 4) + (c << 8) + (d << 12);
+endmodule
+EOT
+prep -top top
+design -save gold
+alumacc
+maccmap -tree
+opt_clean
+select -assert-count 1 t:$add
+techmap
+design -stash gate
+design -load gold
+design -copy-from gate -as gate top
+rename top gold
+miter -equiv -flatten -make_assert gold gate miter
+sat -verify -prove-asserts -show-ports miter

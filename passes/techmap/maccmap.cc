@@ -434,6 +434,29 @@ struct MaccTree
 		add(below, low, negate, is_signed, level);
 	}
 
+	// Two terms without a bit in common are one, no adder: the partial products
+	// p0 and p3 << 36 of a wide multiplication. The lower one is unsigned, and
+	// of those above it the nearest is taken.
+	void join()
+	{
+		for (int i = 0; i < GetSize(terms); i++) {
+			if (terms[i].is_signed)
+				continue;
+			int top = terms[i].low + GetSize(terms[i].sig), best = -1;
+			for (int j = 0; j < GetSize(terms); j++)
+				if (j != i && terms[j].low >= top && terms[j].do_subtract == terms[i].do_subtract &&
+						terms[j].level == terms[i].level && (best < 0 || terms[j].low < terms[best].low))
+					best = j;
+			if (best < 0)
+				continue;
+			terms[i].sig.append(RTLIL::SigSpec(State::S0, terms[best].low - top));
+			terms[i].sig.append(terms[best].sig);
+			terms[i].is_signed = terms[best].is_signed;
+			terms.erase(terms.begin() + best);
+			i = -1; // (what has grown may take another)
+		}
+	}
+
 	RTLIL::SigSpec synth()
 	{
 		RTLIL::Const rest = constant;
@@ -449,6 +472,7 @@ struct MaccTree
 			bool is_signed = rest[low+size-1] == State::S1 && low + size < width;
 			terms.push_back({RTLIL::SigSpec(rest).extract(low, size), low, false, is_signed, 0, count++});
 		}
+		join();
 		// the two that are known first, of those the two that start lowest
 		while (GetSize(terms) > 1) {
 			std::sort(terms.begin(), terms.end(), [](const Term &a, const Term &b) {
