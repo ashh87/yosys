@@ -1,0 +1,63 @@
+# Sums that opt_expr and wreduce have narrowed reach the sums that read them
+# as sign- or zero-extended bits: still one $macc_v2, not a sum each.
+read_verilog -sv <<EOF
+module signs(input signed [4:0] a, b, c, output [13:0] y);
+	function automatic [13:0] times_12(input signed [4:0] x);
+		reg [13:0] v;
+		begin
+			v = {{9{x[4]}}, x};
+			times_12 = (v << 4) - (v << 2);
+		end
+	endfunction
+	assign y = times_12(a) + times_12(b) - times_12(c);
+endmodule
+module zeros(input [7:0] a, b, c, d, output [11:0] y);
+	wire [8:0] s = a + b, t = c + d;
+	assign y = {3'b0, s} + {3'b0, t};
+endmodule
+EOF
+prep
+design -save gold
+opt -full
+wreduce
+opt_clean
+alumacc
+select -assert-count 1 signs/t:$macc_v2
+select -assert-none signs/t:$alu
+select -assert-count 1 zeros/t:$macc_v2
+select -assert-none zeros/t:$alu
+maccmap -unmap
+opt_clean
+design -stash gate
+design -copy-from gold -as gold_signs signs
+design -copy-from gate -as gate_signs signs
+design -copy-from gold -as gold_zeros zeros
+design -copy-from gate -as gate_zeros zeros
+miter -equiv -flatten -make_outputs gold_signs gate_signs miter_signs
+miter -equiv -flatten -make_outputs gold_zeros gate_zeros miter_zeros
+sat -verify -prove trigger 0 miter_signs
+sat -verify -prove trigger 0 miter_zeros
+
+# Sums that wrap at their own width stay on their own: three 1-bit numbers
+# reach -3, which 2 bits do not hold; nor do 8 bits hold -(-128).
+design -reset
+read_verilog -sv <<EOF
+module wraps(input signed a, b, c, input signed [7:0] d, input signed [5:0] e,
+		output signed [5:0] y, output signed [9:0] z);
+	wire signed [1:0] s = a + b + c;
+	wire signed [7:0] n = -d;
+	assign y = s + e;
+	assign z = n + e;
+endmodule
+EOF
+prep
+design -save gold
+alumacc
+maccmap -unmap
+techmap
+opt_clean
+design -stash gate
+design -copy-from gold -as gold wraps
+design -copy-from gate -as gate wraps
+miter -equiv -flatten -make_outputs gold gate miter
+sat -verify -prove trigger 0 miter

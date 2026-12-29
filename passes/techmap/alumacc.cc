@@ -20,6 +20,7 @@
 #include "kernel/yosys.h"
 #include "kernel/sigtools.h"
 #include "kernel/macc.h"
+#include "libs/bigint/BigIntegerLibrary.hh"
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
@@ -167,9 +168,14 @@ struct AlumaccWorker
 					bit_users[bit]++;
 
 		for (auto cell : module->cells())
-		for (auto &conn : cell->connections())
+		for (auto &conn : cell->connections()) {
+			// a sign-extended value is still used once by the port
+			pool<RTLIL::SigBit> bits;
 			for (auto bit : sigmap(conn.second))
+				bits.insert(bit);
+			for (auto bit : bits)
 				bit_users[bit]++;
+		}
 	}
 
 	void extract_macc()
@@ -226,40 +232,64 @@ struct AlumaccWorker
 		}
 	}
 
-	static bool macc_may_overflow(Macc &macc, int width, bool is_signed)
+	// opt_expr and wreduce leave an extended sum as the bits of the narrower
+	// sum and copies of its top bit (or zeros): make such a term the narrower
+	// sum itself, so that merge_macc() finds it.
+	void strip_extensions()
 	{
-		std::vector<int> port_sizes;
+		for (auto &it : sig_macc)
+		for (auto &term : it.second->macc.terms)
+		{
+			auto &sig = term.in_a;
+			int size = GetSize(sig);
 
-		for (auto &port : macc.terms) {
-			if (port.is_signed != is_signed)
-				return true;
-			if (!port.is_signed && port.do_subtract)
-				return true;
-			if (GetSize(port.in_b))
-				port_sizes.push_back(GetSize(port.in_a) + GetSize(port.in_b));
-			else
-				port_sizes.push_back(GetSize(port.in_a));
-		}
+			// the macc extends the term itself unless it covers the output
+			if (GetSize(term.in_b) || size < 2 || sig_macc.count(sig) ||
+					(!term.is_signed && size < GetSize(it.first)))
+				continue;
 
-		std::sort(port_sizes.begin(), port_sizes.end());
+			bool zeros = sig[size-1] == State::S0;
+			int narrow = size;
+			while (narrow > 1 && sig[narrow-1] == sig[size-1])
+				narrow--;
+			if (!zeros)
+				narrow++;
 
-		int acc_sum = 0, acc_shift = 0;
-		for (int sz : port_sizes) {
-			while ((sz - acc_shift) > 20) {
-				if (acc_sum & 1)
-					acc_sum++;
-				acc_sum = acc_sum >> 1;
-				acc_shift++;
+			auto base = sig.extract(0, narrow);
+			if (narrow < size && sig_macc.count(base)) {
+				sig = base;
+				term.is_signed = !zeros;
 			}
-			acc_sum += (1 << (sz - acc_shift)) - 1;
+		}
+	}
+
+	// Whether the sum can be outside the range of a (signed) number of this width
+	static bool macc_may_overflow(const Macc &macc, int width, bool is_signed)
+	{
+		auto power = [](int n) { return BigInteger(BigUnsigned(1) << n); };
+		auto range = [&](int size, bool is_signed) {
+			if (size == 0)
+				return std::make_pair(BigInteger(0), BigInteger(0));
+			if (is_signed)
+				return std::make_pair(-power(size-1), power(size-1) - 1);
+			return std::make_pair(BigInteger(0), power(size) - 1);
+		};
+
+		BigInteger low = 0, high = 0;
+		for (auto &term : macc.terms) {
+			auto [term_low, term_high] = range(GetSize(term.in_a), term.is_signed);
+			if (GetSize(term.in_b)) {
+				auto [b_low, b_high] = range(GetSize(term.in_b), term.is_signed);
+				BigInteger products[] = {term_low * b_low, term_low * b_high, term_high * b_low, term_high * b_high};
+				term_low = *std::min_element(products, products + 4);
+				term_high = *std::max_element(products, products + 4);
+			}
+			low += term.do_subtract ? -term_high : term_low;
+			high += term.do_subtract ? -term_low : term_high;
 		}
 
-		while (acc_sum) {
-			acc_sum = acc_sum >> 1;
-			acc_shift++;
-		}
-
-		return acc_shift > width;
+		auto [min, max] = range(width, is_signed);
+		return low < min || high > max;
 	}
 
 	void merge_macc()
@@ -632,6 +662,7 @@ struct AlumaccWorker
 
 		count_bit_users();
 		extract_macc();
+		strip_extensions();
 		merge_macc();
 
 		if (macc_only) {
