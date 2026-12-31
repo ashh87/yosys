@@ -1438,6 +1438,12 @@ AST_INTERNAL::process_and_replace_module(RTLIL::Design *design,
 		 << "_before_process_and_replace_module_"
 		 << ast_autoidx();
 
+	// The new module takes the old one's name, which is not that of its AST if
+	// the module was renamed, as hierarchy -chparam does with the top module.
+	new_ast->str = old_module->name.str();
+	if (original_ast != nullptr)
+		original_ast->str = new_ast->str;
+
 	design->rename(old_module, new_name.str());
 	old_module->set_bool_attribute(ID::to_delete);
 

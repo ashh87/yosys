@@ -1,0 +1,37 @@
+# With -chparam, the top module is a renamed copy of the derived one. It is
+# processed again once "sub" is there (for the width of its port), and must
+# keep its name then.
+
+read_verilog -sv <<EOT
+module top #(parameter int N = 4)(input [N-1:0] a, output y);
+	sub #(.C(1)) s (.a(a != '0), .y(y));
+endmodule
+module sub #(parameter int C = 0)(input a, output y);
+	assign y = ~a;
+endmodule
+EOT
+hierarchy -check -top top -chparam N 8
+select -assert-mod-count 1 top
+select -assert-count 1 top/w:a top/s:8 %i
+select -assert-count 1 top/c:s
+select -assert-mod-count 2 =*
+proc
+flatten
+opt_clean
+sat -verify -prove y 1 -set a 0
+sat -verify -prove y 0 -set a 128
+
+design -reset
+
+# The top module read with -defer
+read_verilog -sv -defer <<EOT
+module top #(parameter int N = 4)(input [N-1:0] a, output y);
+	sub #(.C(1)) s (.a(a != '0), .y(y));
+endmodule
+module sub #(parameter int C = 0)(input a, output y);
+	assign y = ~a;
+endmodule
+EOT
+hierarchy -check -top top -chparam N 8
+select -assert-mod-count 1 top
+select -assert-count 1 top/w:a top/s:8 %i
